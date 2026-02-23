@@ -1,0 +1,303 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Pipeline de Streaming com Lambda + S3 + Athena'
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: production
+    Description: Nome do ambiente
+  SensorDataBucketName:
+    Type: String
+    Default: sensor-data-pipeline-bucket
+    Description: Nome do bucket S3 para dados de sensores
+  AthenaOutputBucketName:
+    Type: String
+    Default: athena-query-results-bucket
+    Description: Nome do bucket S3 para resultados Athena
+  AccessLogsBucketName:
+    Type: String
+    Default: sensor-pipeline-access-logs-bucket
+    Description: Nome do bucket S3 para logs de acesso
+  VpcSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets para a Lambda
+  VpcSecurityGroupIds:
+    Type: List<AWS::EC2::SecurityGroup::Id>
+    Description: Security Groups para a Lambda
+
+Resources:
+  SensorDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${SensorDataBucketName}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogsBucketName
+        LogFilePrefix: sensor-data/
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 90
+          - Id: DeleteOldData
+            Status: Enabled
+            ExpirationInDays: 365
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: SensorPipeline
+
+  AthenaResultsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AthenaOutputBucketName}-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogsBucketName
+        LogFilePrefix: athena-results/
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldResults
+            Status: Enabled
+            ExpirationInDays: 7
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  SensorEventsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: sensor-events
+      DisplayName: Sensor Events Topic
+      KmsMasterKeyId: !Ref SensorEventsKmsKey
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  SensorEventsKmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: KMS key for SNS topic encryption
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountRoot
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowSNSUsage
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action:
+              - 'kms:Decrypt'
+              - 'kms:Encrypt'
+              - 'kms:GenerateDataKey*'
+            Resource: '*'
+
+  SensorEventsDLQ:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      QueueName: sensor-events-dlq
+      MessageRetentionPeriod: 1209600
+      VisibilityTimeout: 300
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Purpose
+          Value: DeadLetterQueue
+
+  SensorEventsDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref SensorEventsDLQ
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: 'sns.amazonaws.com'
+            Action:
+              - 'sqs:SendMessage'
+            Resource: !GetAtt SensorEventsDLQ.Arn
+            Condition:
+              ArnEquals:
+                'aws:SourceArn': !Ref SensorEventsTopic
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: sensor-processor-lambda-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - 'arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+        - !Ref LambdaS3AccessPolicy
+        - !Ref LambdaSNSPublishPolicy
+
+  LambdaS3AccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: sensor-pipeline-s3-access
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - 's3:PutObject'
+              - 's3:GetObject'
+            Resource: !Sub '${SensorDataBucket.Arn}/*'
+
+  LambdaSNSPublishPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: sensor-pipeline-sns-publish
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - 'sns:Publish'
+            Resource: !Ref SensorEventsTopic
+
+  SensorProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: sensor-data-processor
+      Runtime: python3.11
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 60
+      MemorySize: 512
+      VpcConfig:
+        SecurityGroupIds: !Ref VpcSecurityGroupIds
+        SubnetIds: !Ref VpcSubnetIds
+      Environment:
+        Variables:
+          S3_BUCKET: !Ref SensorDataBucket
+      Code:
+        ZipFile: |
+          import json
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': 'OK'}
+
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SensorProcessorFunction
+      Action: 'lambda:InvokeFunction'
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref SensorEventsTopic
+
+  SensorEventStream:
+    Type: AWS::Kinesis::Stream
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: sensor-events-stream
+      RetentionPeriodHours: 24
+      StreamModeDetails:
+        StreamMode: ON_DEMAND
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  AthenaQueryWorkgroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: sensor-pipeline-workgroup
+      Description: Workgroup para queries de sensores
+      WorkGroupConfiguration:
+        ResultConfiguration:
+          OutputLocation: !Sub 's3://${AthenaResultsBucket}/'
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: sensor-processor-errors
+      AlarmDescription: Alert when Lambda function has errors
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref SensorProcessorFunction
+      AlarmActions:
+        - !Ref SensorEventsTopic
+
+Outputs:
+  SensorDataBucketName:
+    Description: Name of the S3 bucket for sensor data
+    Value: !Ref SensorDataBucket
+    Export:
+      Name: SensorDataBucket
+
+  SensorEventTopicArn:
+    Description: ARN of the SNS topic
+    Value: !Ref SensorEventsTopic
+    Export:
+      Name: SensorEventTopicArn
+
+  LambdaFunctionArn:
+    Description: ARN of the Lambda processor
+    Value: !GetAtt SensorProcessorFunction.Arn
+    Export:
+      Name: SensorProcessorFunctionArn
+
+  AthenaWorkgroupName:
+    Description: Name of the Athena workgroup
+    Value: !Ref AthenaQueryWorkgroup
+    Export:
+      Name: AthenaWorkgroupName
+
+  KinesisStreamArn:
+    Description: ARN of the Kinesis stream
+    Value: !GetAtt SensorEventStream.Arn
+    Export:
+      Name: SensorEventStreamArn
+
+  SensorDLQUrl:
+    Description: URL of the dead letter queue
+    Value: !Ref SensorEventsDLQ
+    Export:
+      Name: SensorEventsDLQUrl

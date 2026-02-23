@@ -1,0 +1,109 @@
+name: Deploy to AWS
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        default: 'production'
+        type: choice
+        options:
+          - development
+          - staging
+          - production
+
+jobs:
+  test_and_deploy:
+    runs-on: ubuntu-latest
+    environment: 
+      name: ${{ github.event.inputs.environment || 'production' }}
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.11'
+    
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: us-east-1
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    - name: Run tests
+      run: |
+        pytest tests/unit -v --tb=short
+    
+    - name: Validate CloudFormation
+      run: |
+        aws cloudformation validate-template \
+          --template-body file://infrastructure/cloudformation_template.yaml \
+          --region us-east-1
+    
+    - name: Package Lambda function
+      run: |
+        cd lambda_functions
+        pip install -r requirements.txt -t package/
+        cp process_sensor_data.py package/
+        cd package && zip -r ../lambda_function.zip . && cd ..
+    
+    - name: Deploy Lambda
+      run: |
+        aws lambda update-function-code \
+          --function-name sensor-data-processor \
+          --zip-file fileb://lambda_functions/lambda_function.zip \
+          || echo "Function may not exist yet"
+    
+    - name: Deploy Infrastructure (CloudFormation)
+      run: |
+        aws cloudformation deploy \
+          --template-file infrastructure/cloudformation_template.yaml \
+          --stack-name sensor-pipeline-stack \
+          --parameter-overrides EnvironmentName=${{ github.event.inputs.environment || 'production' }} \
+          --capabilities CAPABILITY_NAMED_IAM \
+          --region us-east-1
+    
+    - name: Run smoke tests
+      run: |
+        pytest tests/integration -v -k "not slow"
+      continue-on-error: true
+    
+    - name: Notify Slack (optional)
+      if: always() && vars.SLACK_WEBHOOK_URL != ''
+      shell: bash
+      env:
+        WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK }}
+        STATUS: ${{ job.status }}
+      run: |
+        if [ -n "$WEBHOOK_URL" ]; then
+          curl -X POST "$WEBHOOK_URL" \
+            -H 'Content-Type: application/json' \
+            -d "{\"text\": \"Deployment $STATUS - ${{ github.repository }} (${{ github.ref }})\"}"
+        fi
+      continue-on-error: true
+    
+    - name: Create Deployment
+      if: success()
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const env = '${{ github.event.inputs.environment }}' || 'production';
+          github.rest.repos.createDeployment({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            ref: context.sha,
+            environment: env,
+            auto_merge: false,
+            required_contexts: []
+          })

@@ -1,0 +1,109 @@
+version: '3.8'
+
+services:
+  # LocalStack - Emula serviços AWS localmente
+  localstack:
+    image: localstack/localstack:latest
+    ports:
+      - "4566:4566" # Endpoint único do LocalStack
+      - "4571:4571" # Kinesis
+    environment:
+      - SERVICES=sns,s3,lambda,athena,glue,sts
+      - DEBUG=1
+      - DATA_DIR=/tmp/localstack/data
+      - DOCKER_HOST=unix:///var/run/docker.sock
+      - AWS_ACCESS_KEY_ID=testing
+      - AWS_SECRET_ACCESS_KEY=testing
+      - AWS_DEFAULT_REGION=us-east-1
+    volumes:
+      - "${TMPDIR}:/tmp/localstack"
+      - "/var/run/docker.sock:/var/run/docker.sock"
+    networks:
+      - pipeline-network
+    healthcheck:
+      test: [ "CMD", "awslocal", "kinesis", "list-streams" ]
+      interval: 5s
+      timeout: 10s
+      retries: 5
+
+  # Sensor Simulator
+  sensor-simulator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - AWS_ACCESS_KEY_ID=testing
+      - AWS_SECRET_ACCESS_KEY=testing
+      - AWS_DEFAULT_REGION=us-east-1
+      - SNS_TOPIC_ARN=arn:aws:sns:us-east-1:000000000000:sensor-events
+      - NUM_SENSORS=5
+      - INTERVAL_SECONDS=5
+    depends_on:
+      localstack:
+        condition: service_healthy
+    networks:
+      - pipeline-network
+    command: python sensor_simulator/local_simulator.py
+    restart: unless-stopped
+
+  # API Gateway Simulator (opcional - para testes)
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - AWS_ACCESS_KEY_ID=testing
+      - AWS_SECRET_ACCESS_KEY=testing
+      - AWS_DEFAULT_REGION=us-east-1
+      - FLASK_APP=api/app.py
+      - FLASK_ENV=development
+    depends_on:
+      - localstack
+    networks:
+      - pipeline-network
+    volumes:
+      - ./:/app
+    command: python -m flask run --host=0.0.0.0
+    restart: unless-stopped
+
+  # WebSocket Real-time Dashboard
+  websocket-dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "5000:5000"
+    environment:
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - AWS_ACCESS_KEY_ID=testing
+      - AWS_SECRET_ACCESS_KEY=testing
+      - AWS_DEFAULT_REGION=us-east-1
+      - FLASK_APP=api/websocket_dashboard.py
+      - FLASK_ENV=development
+      - ATHENA_DATABASE=sensor_db
+      - ATHENA_S3_OUTPUT_LOCATION=s3://athena-results/
+    depends_on:
+      - localstack
+      - api
+    networks:
+      - pipeline-network
+    volumes:
+      - ./:/app
+    command: python api/websocket_dashboard.py
+    restart: unless-stopped
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:5000/health" ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+networks:
+  pipeline-network:
+    driver: bridge
+
+volumes:
+  localstack:
